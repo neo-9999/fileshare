@@ -178,8 +178,8 @@
     .alert-info { background: #eef6fc; border-color: #bddbf2; color: #245269; }
     .alert-danger { background: #fdf2f2; border-color: #ebccd1; color: #a94442; }
     .alert-success { background: #eff8ee; border-color: #c8e5c5; color: #3c763d; }
-    .share-box { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-    .share-box .input { flex: 1; min-width: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .tx-link-row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .tx-link-row .input { flex: 1; min-width: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .dl-toolbar {
       display: flex;
       flex-wrap: wrap;
@@ -336,7 +336,7 @@
             <div class="panel-head">Share Link Ready</div>
             <div class="panel-body">
               <div class="hint" id="resultMeta"></div>
-              <div class="share-box">
+              <div class="tx-link-row">
                 <input class="input" id="shareUrlInput" readonly>
                 <button class="btn btn-primary" id="btnCopyShare">Copy Link</button>
                 <a class="btn btn-default" id="btnOpenShare" target="_blank" rel="noopener">Open Share Page</a>
@@ -956,8 +956,9 @@
           var upInfo = sess.uploads[i];
           if (upInfo.done) {
             entry.pct = 100;
+            entry.status = 'Done';
             entry.barEl.style.width = '100%';
-            entry.metaEl.textContent = 'Done';
+            entry.metaEl.textContent = entry.status;
             continue;
           }
 
@@ -1008,8 +1009,9 @@
             retries = 0;
           }
           entry.pct = 100;
+          entry.status = 'Done · ' + fmtSize(total);
           entry.barEl.style.width = '100%';
-          entry.metaEl.textContent = 'Done · ' + fmtSize(total);
+          entry.metaEl.textContent = entry.status;
         }
 
         var finResp = await fetch('/api/sessions/' + sess.sid + '/finalize', {
