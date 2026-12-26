@@ -7,11 +7,13 @@ const { Transform, pipeline } = require('stream');
 
 const TRANSFER_HTML_PATH = path.join(__dirname, 'www', 'transfer.html');
 const MB = 1024 * 1024;
+const UINT32_MAX = 0xFFFFFFFFn;
 const MAX_TTL_SEC = 30 * 86400; // Max retention: 30 days
 const ONE_TIME_MAX_TTL_SEC = 7 * 86400; // Max retention for un-downloaded one-time files: 7 days
 const UPLOADING_STALE_MS = 6 * 3600 * 1000; // Keep incomplete uploads for 6 hours
 const PREVIEW_LIMIT = 512 * 1024; // Text preview limit: 512 KB
 const MAX_FILES_PER_SESSION = 20;
+const MAX_AUTH_ENTRIES = 5000;
 
 const RETENTIONS = [
   { key: 'one-time', label: 'One-time download (deleted after 1 download, max 7 days)' },
@@ -34,6 +36,12 @@ function getConfig() {
   const chunkMB = Math.min(50, Math.max(1, Number(process.env.FS_CHUNK_MB) || 8));
   const defaultTtl = String(process.env.FS_DEFAULT_TTL || '86400');
 
+  const maxFails = Math.max(1, Math.floor(Number(process.env.FS_MAX_FAILS) || 5));
+  const failWindowSec = Math.max(30, Math.floor(Number(process.env.FS_FAIL_WINDOW_SEC) || 600));
+  const lockoutSec = Math.max(10, Math.floor(Number(process.env.FS_LOCKOUT_SEC) || 300));
+  const maxLockoutSec = Math.max(lockoutSec, Math.floor(Number(process.env.FS_MAX_LOCKOUT_SEC) || 3600));
+  const trustProxy = process.env.FS_TRUST_PROXY === '1';
+
   return {
     dataDir,
     filesDir: path.join(dataDir, 'files'),
@@ -49,6 +57,11 @@ function getConfig() {
     maxTotalMB,
     chunkMB,
     defaultRetention: VALID_RETENTION_KEYS.has(defaultTtl) ? defaultTtl : '86400',
+    maxFails,
+    failWindowMs: failWindowSec * 1000,
+    lockoutSec,
+    maxLockoutSec,
+    trustProxy,
   };
 }
 
@@ -70,6 +83,7 @@ function getTransferHtml() {
 
 let meta = Object.create(null);
 const pendingUploads = new Map(); // uploadId -> { sid, fid, name, expectedSize, offset, busy, partPath, createdAt }
+const authFailures = new Map(); // scopeKey -> { count, firstFailAt, strikes, lockedUntil, lastSeen }
 let activeStreamingBytes = 0;
 
 function loadMeta() {
@@ -94,6 +108,120 @@ function saveMeta() {
 }
 
 loadMeta();
+
+// --- Brute-force protection helpers ---
+
+function getClientIp(req) {
+  const cfg = getConfig();
+  if (cfg.trustProxy) {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (cfIp) return String(cfIp).trim().slice(0, 64);
+    const xff = req.headers['x-forwarded-for'];
+    if (xff) return String(xff).split(',')[0].trim().slice(0, 64);
+  }
+  return String((req.socket && req.socket.remoteAddress) || 'unknown');
+}
+
+function pruneAuthFailures(now = Date.now()) {
+  const cfg = getConfig();
+  const maxIdleMs = Math.max(cfg.failWindowMs * 2, cfg.maxLockoutSec * 1000);
+  for (const [key, entry] of authFailures.entries()) {
+    if (entry.lockedUntil <= now && now - entry.lastSeen > maxIdleMs) {
+      authFailures.delete(key);
+    }
+  }
+}
+
+function getLockStatus(key) {
+  const entry = authFailures.get(key);
+  if (!entry) return { locked: false, retryAfter: 0 };
+  const now = Date.now();
+  if (entry.lockedUntil > now) {
+    return { locked: true, retryAfter: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
+  }
+  return { locked: false, retryAfter: 0 };
+}
+
+function recordAuthFailure(key) {
+  const cfg = getConfig();
+  const now = Date.now();
+  if (authFailures.size >= MAX_AUTH_ENTRIES) {
+    pruneAuthFailures(now);
+    if (authFailures.size >= MAX_AUTH_ENTRIES) {
+      const oldestKey = authFailures.keys().next().value;
+      if (oldestKey !== undefined) authFailures.delete(oldestKey);
+    }
+  }
+
+  let entry = authFailures.get(key);
+  if (entry && entry.lockedUntil > now) {
+    return {
+      locked: true,
+      retryAfter: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)),
+      attemptsRemaining: 0,
+    };
+  }
+
+  const maxStrikeIdleMs = Math.max(cfg.failWindowMs * 2, cfg.maxLockoutSec * 1000);
+  if (!entry || now - entry.firstFailAt > cfg.failWindowMs) {
+    const keepStrikes = entry && (now - entry.lastSeen <= maxStrikeIdleMs) ? entry.strikes : 0;
+    entry = { count: 0, firstFailAt: now, strikes: keepStrikes, lockedUntil: 0, lastSeen: now };
+  }
+
+  entry.count += 1;
+  entry.lastSeen = now;
+
+  if (entry.count >= cfg.maxFails) {
+    entry.strikes += 1;
+    entry.count = 0;
+    const multiplier = Math.pow(2, Math.min(entry.strikes - 1, 10));
+    const cooldownSec = Math.min(cfg.maxLockoutSec, cfg.lockoutSec * multiplier);
+    entry.lockedUntil = now + cooldownSec * 1000;
+    authFailures.set(key, entry);
+    return { locked: true, retryAfter: cooldownSec, attemptsRemaining: 0 };
+  }
+
+  authFailures.set(key, entry);
+  return {
+    locked: false,
+    retryAfter: 0,
+    attemptsRemaining: cfg.maxFails - entry.count,
+  };
+}
+
+function recordAuthSuccess(key) {
+  authFailures.delete(key);
+}
+
+function formatDuration(seconds) {
+  const s = Math.max(1, Math.ceil(seconds));
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+  }
+  return `${s}s`;
+}
+
+function sendTooManyRequests(res, retryAfter, extra = {}) {
+  if (res.headersSent) return;
+  const body = Buffer.from(JSON.stringify({
+    error: `Too many failed attempts. Please wait ${formatDuration(retryAfter)} before trying again.`,
+    locked: true,
+    retryAfter,
+    ...extra,
+  }), 'utf8');
+  res.writeHead(429, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': body.length,
+    'retry-after': String(retryAfter),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(body);
+}
+
+// --- Crypto & request helpers ---
 
 function sha256Buf(str) {
   return crypto.createHash('sha256').update(String(str)).digest();
@@ -121,27 +249,119 @@ function extractToken(req, parsedUrl) {
   return '';
 }
 
-function checkUploadAuth(req, parsedUrl) {
-  const cfg = getConfig();
-  if (!cfg.uploadPass) return false;
-  return safeEqual(extractToken(req, parsedUrl), cfg.uploadPass);
+function extractDownloadPassword(req, parsedUrl) {
+  const hasHeader = Object.hasOwn(req.headers, 'x-download-pass') && req.headers['x-download-pass'] !== '';
+  const hasParam = parsedUrl.searchParams.has('p') && parsedUrl.searchParams.get('p') !== '';
+  if (hasHeader) return { provided: true, value: safeDecode(req.headers['x-download-pass']) };
+  if (hasParam) return { provided: true, value: parsedUrl.searchParams.get('p') || '' };
+  return { provided: false, value: '' };
 }
 
-function checkAdminAuth(req, parsedUrl) {
-  const cfg = getConfig();
-  if (!cfg.adminPass) return false;
-  return safeEqual(extractToken(req, parsedUrl), cfg.adminPass);
+function requireSecretAuth(req, res, parsedUrl, scope, expectedSecret, label) {
+  if (!expectedSecret) {
+    sendJson(res, 403, { error: `FS_UPLOAD_PASS is not configured in .env; ${label} endpoints are disabled` });
+    return false;
+  }
+  const key = `${scope}:${getClientIp(req)}`;
+  const lock = getLockStatus(key);
+  if (lock.locked) {
+    sendTooManyRequests(res, lock.retryAfter);
+    return false;
+  }
+
+  const token = extractToken(req, parsedUrl);
+  if (safeEqual(token, expectedSecret)) {
+    recordAuthSuccess(key);
+    return true;
+  }
+
+  const fail = recordAuthFailure(key);
+  if (fail.locked) {
+    sendTooManyRequests(res, fail.retryAfter);
+    return false;
+  }
+  const attemptWord = fail.attemptsRemaining === 1 ? 'attempt' : 'attempts';
+  sendJson(res, 401, {
+    error: `Invalid ${label} password (${fail.attemptsRemaining} ${attemptWord} remaining before cooldown)`,
+    attemptsRemaining: fail.attemptsRemaining,
+  });
+  return false;
 }
 
-function checkDownloadPass(req, parsedUrl, session) {
+function requireUploadAuth(req, res, parsedUrl) {
+  return requireSecretAuth(req, res, parsedUrl, 'upload', getConfig().uploadPass, 'upload');
+}
+
+function requireAdminAuth(req, res, parsedUrl) {
+  return requireSecretAuth(req, res, parsedUrl, 'admin', getConfig().adminPass, 'admin');
+}
+
+function requireDownloadAuth(req, res, parsedUrl, session, { htmlRedirect = false } = {}) {
   if (!session.passHash) return true;
-  const raw = req.headers['x-download-pass']
-    ? safeDecode(req.headers['x-download-pass'])
-    : (parsedUrl.searchParams.get('p') || '');
-  if (!raw) return false;
-  const gotHash = sha256Buf(raw).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(gotHash, 'hex'), Buffer.from(session.passHash, 'hex'));
+
+  const { provided, value } = extractDownloadPassword(req, parsedUrl);
+  const acceptHtml = (req.headers['accept'] || '').includes('text/html');
+  const key = `dl:${session.sid}:${getClientIp(req)}`;
+
+  // Redirect plain browser navigation without a password query directly to the share gate
+  if (htmlRedirect && req.method === 'GET' && acceptHtml && !provided) {
+    res.writeHead(302, { location: `/s/${session.sid}`, 'cache-control': 'no-store' });
+    res.end();
+    return false;
+  }
+
+  const lock = getLockStatus(key);
+  if (lock.locked) {
+    sendTooManyRequests(res, lock.retryAfter, {
+      hasPass: true,
+      sid: session.sid,
+      expiresAt: session.expiresAt,
+      oneTime: Boolean(session.oneTime),
+    });
+    return false;
+  }
+
+  if (!provided) {
+    sendJson(res, 401, {
+      error: 'This share is password-protected',
+      hasPass: true,
+      sid: session.sid,
+      expiresAt: session.expiresAt,
+      oneTime: Boolean(session.oneTime),
+    });
+    return false;
+  }
+
+  const gotHash = sha256Buf(value).toString('hex');
+  const matched = crypto.timingSafeEqual(Buffer.from(gotHash, 'hex'), Buffer.from(session.passHash, 'hex'));
+  if (matched) {
+    recordAuthSuccess(key);
+    return true;
+  }
+
+  const fail = recordAuthFailure(key);
+  if (fail.locked) {
+    sendTooManyRequests(res, fail.retryAfter, {
+      hasPass: true,
+      sid: session.sid,
+      expiresAt: session.expiresAt,
+      oneTime: Boolean(session.oneTime),
+    });
+    return false;
+  }
+  const attemptWord = fail.attemptsRemaining === 1 ? 'attempt' : 'attempts';
+  sendJson(res, 401, {
+    error: `Invalid download password (${fail.attemptsRemaining} ${attemptWord} remaining before cooldown)`,
+    hasPass: true,
+    attemptsRemaining: fail.attemptsRemaining,
+    sid: session.sid,
+    expiresAt: session.expiresAt,
+    oneTime: Boolean(session.oneTime),
+  });
+  return false;
 }
+
+// --- Storage & metadata helpers ---
 
 function getDiskUsedBytes() {
   let total = 0;
@@ -165,7 +385,9 @@ function sanitizeName(raw) {
   const decoded = safeDecode(raw || 'unnamed.bin');
   const winNormalized = decoded.replace(/\\/g, '/');
   const base = path.basename(winNormalized);
-  return base.replace(/[\x00-\x1f\x7f]/g, '_').slice(0, 180) || 'unnamed.bin';
+  const cleaned = base.replace(/[\x00-\x1f\x7f]/g, '_').slice(0, 180);
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'unnamed.bin';
+  return cleaned;
 }
 
 function sanitizeComment(raw) {
@@ -292,6 +514,7 @@ function cleanup() {
   }
 
   if (changed) saveMeta();
+  pruneAuthFailures(now);
 
   // Clean up orphaned data files (older than 1 hour)
   fs.readdir(cfg.filesDir, (err, names) => {
@@ -329,6 +552,303 @@ function stopCleanup() {
   clearInterval(cleanupTimer);
 }
 
+// --- Zero-dependency streaming ZIP (STORE + Data Descriptor + ZIP64) ---
+
+const CRC_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) {
+    c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC_TABLE[i] = c >>> 0;
+}
+
+function crc32Update(crc, buf) {
+  let c = (crc ^ 0xFFFFFFFF) >>> 0;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  }
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function toDosDateTime(ms) {
+  const d = new Date(ms || Date.now());
+  const year = Math.min(2107, Math.max(1980, d.getUTCFullYear()));
+  const dosTime = (d.getUTCHours() << 11) | (d.getUTCMinutes() << 5) | Math.floor(d.getUTCSeconds() / 2);
+  const dosDate = ((year - 1980) << 9) | ((d.getUTCMonth() + 1) << 5) | d.getUTCDate();
+  return { dosTime: dosTime & 0xFFFF, dosDate: dosDate & 0xFFFF };
+}
+
+function deduplicateZipNames(rawEntries) {
+  const used = new Set();
+  return rawEntries.map((item) => {
+    const clean = sanitizeName(item.name).replace(/[/\\]/g, '_') || 'file.bin';
+    const ext = path.extname(clean);
+    const stem = ext ? clean.slice(0, -ext.length) : clean;
+    let candidate = clean;
+    let counter = 1;
+    while (used.has(candidate.toLowerCase())) {
+      candidate = `${stem} (${counter})${ext}`;
+      counter += 1;
+    }
+    used.add(candidate.toLowerCase());
+    return { ...item, zipName: candidate };
+  });
+}
+
+function buildZipLayout(rawEntries) {
+  const namedEntries = deduplicateZipNames(rawEntries);
+  let offset = 0n;
+  let cdSize = 0n;
+  const entries = [];
+
+  for (const item of namedEntries) {
+    const nameBuf = Buffer.from(item.zipName, 'utf8');
+    const size = BigInt(item.actualSize);
+    const hasDd = size > 0n;
+    const entryUseZip64 = size >= UINT32_MAX;
+    const flags = hasDd ? 0x0808 : 0x0800; // Bit 3 = Data Descriptor, Bit 11 = UTF-8
+    const { dosTime, dosDate } = toDosDateTime(item.createdAt);
+
+    let lfhExtra = Buffer.alloc(0);
+    if (entryUseZip64) {
+      lfhExtra = Buffer.alloc(20);
+      lfhExtra.writeUInt16LE(0x0001, 0);
+      lfhExtra.writeUInt16LE(16, 2);
+      lfhExtra.writeBigUInt64LE(size, 4);
+      lfhExtra.writeBigUInt64LE(size, 12);
+    }
+
+    const localHeaderOffset = offset;
+    const needSize64 = size >= UINT32_MAX;
+    const needOffset64 = localHeaderOffset >= UINT32_MAX;
+    const extraParts = [];
+    if (needSize64) {
+      const b = Buffer.alloc(16);
+      b.writeBigUInt64LE(size, 0);
+      b.writeBigUInt64LE(size, 8);
+      extraParts.push(b);
+    }
+    if (needOffset64) {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(localHeaderOffset, 0);
+      extraParts.push(b);
+    }
+    let cdExtra = Buffer.alloc(0);
+    if (extraParts.length > 0) {
+      const payload = Buffer.concat(extraParts);
+      cdExtra = Buffer.alloc(4 + payload.length);
+      cdExtra.writeUInt16LE(0x0001, 0);
+      cdExtra.writeUInt16LE(payload.length, 2);
+      payload.copy(cdExtra, 4);
+    }
+
+    const localHeaderLen = BigInt(30 + nameBuf.length + lfhExtra.length);
+    const ddLen = hasDd ? (entryUseZip64 ? 24n : 16n) : 0n;
+    const cdEntryLen = BigInt(46 + nameBuf.length + cdExtra.length);
+
+    entries.push({
+      fid: item.fid,
+      diskPath: item.diskPath,
+      nameBuf,
+      size,
+      hasDd,
+      entryUseZip64,
+      needSize64,
+      needOffset64,
+      needZip64: entryUseZip64 || needSize64 || needOffset64,
+      flags,
+      dosTime,
+      dosDate,
+      lfhExtra,
+      cdExtra,
+      localHeaderOffset,
+    });
+
+    offset += localHeaderLen + size + ddLen;
+    cdSize += cdEntryLen;
+  }
+
+  const cdOffset = offset;
+  const needZip64Eocd = entries.length >= 0xFFFF || cdSize >= UINT32_MAX || cdOffset >= UINT32_MAX;
+  const endLen = needZip64Eocd ? 98n : 22n; // 56 (ZIP64 EOCD) + 20 (Locator) + 22 (EOCD)
+  return {
+    entries,
+    cdOffset,
+    cdSize,
+    needZip64Eocd,
+    totalBytes: cdOffset + cdSize + endLen,
+  };
+}
+
+function makeLocalHeader(entry) {
+  const buf = Buffer.alloc(30 + entry.nameBuf.length + entry.lfhExtra.length);
+  buf.writeUInt32LE(0x04034b50, 0);
+  buf.writeUInt16LE(entry.entryUseZip64 ? 45 : 20, 4);
+  buf.writeUInt16LE(entry.flags, 6);
+  buf.writeUInt16LE(0, 8); // STORE
+  buf.writeUInt16LE(entry.dosTime, 10);
+  buf.writeUInt16LE(entry.dosDate, 12);
+  buf.writeUInt32LE(0, 14); // CRC32 written in data descriptor
+  buf.writeUInt32LE(entry.entryUseZip64 ? 0xFFFFFFFF : 0, 18);
+  buf.writeUInt32LE(entry.entryUseZip64 ? 0xFFFFFFFF : 0, 22);
+  buf.writeUInt16LE(entry.nameBuf.length, 26);
+  buf.writeUInt16LE(entry.lfhExtra.length, 28);
+  entry.nameBuf.copy(buf, 30);
+  if (entry.lfhExtra.length > 0) entry.lfhExtra.copy(buf, 30 + entry.nameBuf.length);
+  return buf;
+}
+
+function makeDataDescriptor(entry, crc) {
+  if (!entry.hasDd) return null;
+  if (entry.entryUseZip64) {
+    const buf = Buffer.alloc(24);
+    buf.writeUInt32LE(0x08074b50, 0);
+    buf.writeUInt32LE(crc >>> 0, 4);
+    buf.writeBigUInt64LE(entry.size, 8);
+    buf.writeBigUInt64LE(entry.size, 16);
+    return buf;
+  }
+  const buf = Buffer.alloc(16);
+  buf.writeUInt32LE(0x08074b50, 0);
+  buf.writeUInt32LE(crc >>> 0, 4);
+  buf.writeUInt32LE(Number(entry.size), 8);
+  buf.writeUInt32LE(Number(entry.size), 12);
+  return buf;
+}
+
+function makeCentralDirHeader(entry, crc) {
+  const buf = Buffer.alloc(46 + entry.nameBuf.length + entry.cdExtra.length);
+  buf.writeUInt32LE(0x02014b50, 0);
+  buf.writeUInt16LE(entry.needZip64 ? 45 : 20, 4);
+  buf.writeUInt16LE(entry.needZip64 ? 45 : 20, 6);
+  buf.writeUInt16LE(entry.flags, 8);
+  buf.writeUInt16LE(0, 10); // STORE
+  buf.writeUInt16LE(entry.dosTime, 12);
+  buf.writeUInt16LE(entry.dosDate, 14);
+  buf.writeUInt32LE(crc >>> 0, 16);
+  buf.writeUInt32LE(entry.needSize64 ? 0xFFFFFFFF : Number(entry.size), 20);
+  buf.writeUInt32LE(entry.needSize64 ? 0xFFFFFFFF : Number(entry.size), 24);
+  buf.writeUInt16LE(entry.nameBuf.length, 28);
+  buf.writeUInt16LE(entry.cdExtra.length, 30);
+  buf.writeUInt16LE(0, 32); // File comment length
+  buf.writeUInt16LE(0, 34); // Disk number start
+  buf.writeUInt16LE(0, 36); // Internal file attributes
+  buf.writeUInt32LE(0, 38); // External file attributes
+  buf.writeUInt32LE(entry.needOffset64 ? 0xFFFFFFFF : Number(entry.localHeaderOffset), 42);
+  entry.nameBuf.copy(buf, 46);
+  if (entry.cdExtra.length > 0) entry.cdExtra.copy(buf, 46 + entry.nameBuf.length);
+  return buf;
+}
+
+function makeEndRecords(layout) {
+  const count = layout.entries.length;
+  const parts = [];
+  if (layout.needZip64Eocd) {
+    const z64 = Buffer.alloc(56);
+    z64.writeUInt32LE(0x06064b50, 0);
+    z64.writeBigUInt64LE(44n, 4);
+    z64.writeUInt16LE(45, 12);
+    z64.writeUInt16LE(45, 14);
+    z64.writeUInt32LE(0, 16);
+    z64.writeUInt32LE(0, 20);
+    z64.writeBigUInt64LE(BigInt(count), 24);
+    z64.writeBigUInt64LE(BigInt(count), 32);
+    z64.writeBigUInt64LE(layout.cdSize, 40);
+    z64.writeBigUInt64LE(layout.cdOffset, 48);
+
+    const loc = Buffer.alloc(20);
+    loc.writeUInt32LE(0x07064b50, 0);
+    loc.writeUInt32LE(0, 4);
+    loc.writeBigUInt64LE(layout.cdOffset + layout.cdSize, 8);
+    loc.writeUInt32LE(1, 16);
+
+    parts.push(z64, loc);
+  }
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(count >= 0xFFFF ? 0xFFFF : count, 8);
+  eocd.writeUInt16LE(count >= 0xFFFF ? 0xFFFF : count, 10);
+  eocd.writeUInt32LE(layout.cdSize >= UINT32_MAX ? 0xFFFFFFFF : Number(layout.cdSize), 12);
+  eocd.writeUInt32LE(layout.cdOffset >= UINT32_MAX ? 0xFFFFFFFF : Number(layout.cdOffset), 16);
+  eocd.writeUInt16LE(0, 20);
+  parts.push(eocd);
+
+  return Buffer.concat(parts);
+}
+
+function writeChunk(res, buf, state) {
+  if (state.aborted || res.destroyed || res.writableEnded) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const ok = res.write(buf);
+    if (ok) return resolve(true);
+    const onDrain = () => {
+      res.removeListener('close', onClose);
+      resolve(!state.aborted);
+    };
+    const onClose = () => {
+      res.removeListener('drain', onDrain);
+      resolve(false);
+    };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+  });
+}
+
+async function pipeFileWithCrc(diskPath, expectedSize, res, state) {
+  let crc = 0;
+  let bytesRead = 0n;
+  const rs = fs.createReadStream(diskPath);
+  state.currentStream = rs;
+  try {
+    for await (const chunk of rs) {
+      if (state.aborted || res.destroyed) return null;
+      bytesRead += BigInt(chunk.length);
+      if (bytesRead > expectedSize) throw new Error('FILE_SIZE_CHANGED');
+      crc = crc32Update(crc, chunk);
+      const ok = await writeChunk(res, chunk, state);
+      if (!ok) return null;
+    }
+    if (bytesRead !== expectedSize) throw new Error('FILE_SIZE_CHANGED');
+    return crc >>> 0;
+  } finally {
+    state.currentStream = null;
+    if (!rs.destroyed) rs.destroy();
+  }
+}
+
+async function streamZipArchive(layout, res, state) {
+  const cdChunks = [];
+  for (const entry of layout.entries) {
+    if (state.aborted || res.destroyed) return;
+    if (!(await writeChunk(res, makeLocalHeader(entry), state))) return;
+
+    let crc = 0;
+    if (entry.size > 0n) {
+      crc = await pipeFileWithCrc(entry.diskPath, entry.size, res, state);
+      if (crc === null) return;
+    }
+
+    const dd = makeDataDescriptor(entry, crc);
+    if (dd && !(await writeChunk(res, dd, state))) return;
+    cdChunks.push(makeCentralDirHeader(entry, crc));
+  }
+
+  for (const cd of cdChunks) {
+    if (!(await writeChunk(res, cd, state))) return;
+  }
+
+  if (!(await writeChunk(res, makeEndRecords(layout), state))) return;
+  if (!state.aborted && !res.destroyed && !res.writableEnded) {
+    res.end();
+  }
+}
+
+// --- Serializers & handlers ---
+
 function serializeSession(session, includeFiles = true) {
   const files = [];
   let totalSize = 0;
@@ -359,6 +879,7 @@ function serializeSession(session, includeFiles = true) {
     fileCount: Object.keys(fMap).length,
     totalSize,
     shareUrl: `/s/${session.sid}`,
+    zipUrl: `/z/${session.sid}`,
     files: includeFiles ? files : undefined,
   };
 }
@@ -377,11 +898,9 @@ function parseRetention(raw, fallback) {
 
 async function handleCreateSession(req, res, parsedUrl) {
   const cfg = getConfig();
-  if (!cfg.uploadPass) {
-    return sendJson(res, 403, { error: 'FS_UPLOAD_PASS is not configured in .env; uploads are disabled' });
-  }
-  if (!checkUploadAuth(req, parsedUrl)) {
-    return sendJson(res, 401, { error: 'Invalid or missing upload password' });
+  if (!requireUploadAuth(req, res, parsedUrl)) {
+    req.resume();
+    return;
   }
 
   let body;
@@ -475,13 +994,9 @@ async function handleCreateSession(req, res, parsedUrl) {
 
 function handleChunkUpload(req, res, parsedUrl, uploadId) {
   const cfg = getConfig();
-  if (!cfg.uploadPass) {
+  if (!requireUploadAuth(req, res, parsedUrl)) {
     req.resume();
-    return sendJson(res, 403, { error: 'Uploads are disabled' });
-  }
-  if (!checkUploadAuth(req, parsedUrl)) {
-    req.resume();
-    return sendJson(res, 401, { error: 'Invalid or missing upload password' });
+    return;
   }
 
   const up = pendingUploads.get(uploadId);
@@ -582,9 +1097,7 @@ function handleChunkUpload(req, res, parsedUrl, uploadId) {
 }
 
 function handleFinalizeSession(req, res, parsedUrl, sid) {
-  if (!checkUploadAuth(req, parsedUrl)) {
-    return sendJson(res, 401, { error: 'Invalid or missing upload password' });
-  }
+  if (!requireUploadAuth(req, res, parsedUrl)) return;
   const session = meta[sid];
   if (!session) return sendJson(res, 404, { error: 'Session not found' });
   if (session.status === 'ready') {
@@ -615,13 +1128,9 @@ function handleFinalizeSession(req, res, parsedUrl, sid) {
 
 function handleSingleUpload(req, res, parsedUrl) {
   const cfg = getConfig();
-  if (!cfg.uploadPass) {
+  if (!requireUploadAuth(req, res, parsedUrl)) {
     req.resume();
-    return sendJson(res, 403, { error: 'FS_UPLOAD_PASS is not configured in .env; uploads are disabled' });
-  }
-  if (!checkUploadAuth(req, parsedUrl)) {
-    req.resume();
-    return sendJson(res, 401, { error: 'Invalid or missing upload password' });
+    return;
   }
 
   const origName = sanitizeName(req.headers['x-file-name'] || parsedUrl.searchParams.get('name'));
@@ -726,15 +1235,7 @@ function handleGetSession(req, res, parsedUrl, sid) {
     saveMeta();
     return sendJson(res, 404, { error: 'Share link has expired' });
   }
-  if (!checkDownloadPass(req, parsedUrl, session)) {
-    return sendJson(res, 401, {
-      error: 'This share is password-protected',
-      hasPass: true,
-      sid: session.sid,
-      expiresAt: session.expiresAt,
-      oneTime: Boolean(session.oneTime),
-    });
-  }
+  if (!requireDownloadAuth(req, res, parsedUrl, session, { htmlRedirect: false })) return;
   sendJson(res, 200, serializeSession(session, true));
 }
 
@@ -749,6 +1250,7 @@ function handleDownload(req, res, parsedUrl, sid, fid) {
     saveMeta();
     return sendJson(res, 404, { error: 'Share has expired' });
   }
+  if (!requireDownloadAuth(req, res, parsedUrl, session, { htmlRedirect: true })) return;
 
   const file = session.files[fid];
   const filePath = path.join(cfg.filesDir, fid);
@@ -759,14 +1261,6 @@ function handleDownload(req, res, parsedUrl, sid, fid) {
   }
   if (file.oneTime && file.downloads >= 1) {
     return sendJson(res, 404, { error: 'This one-time file has already been downloaded or is currently downloading' });
-  }
-
-  if (!checkDownloadPass(req, parsedUrl, session)) {
-    if (req.method === 'GET' && (req.headers['accept'] || '').includes('text/html')) {
-      res.writeHead(302, { location: `/s/${sid}`, 'cache-control': 'no-store' });
-      return res.end();
-    }
-    return sendJson(res, 401, { error: 'Invalid download password' });
   }
 
   res.writeHead(200, {
@@ -788,14 +1282,16 @@ function handleDownload(req, res, parsedUrl, sid, fid) {
     if (!res.headersSent) res.writeHead(500);
     res.end();
   });
-  res.on('finish', () => {
+  const onFinish = () => {
     completed = true;
     if (file.oneTime && meta[sid] && meta[sid].files && meta[sid].files[fid]) {
       removeFile(sid, fid);
       saveMeta();
     }
-  });
-  res.on('close', () => {
+  };
+  res.once('finish', onFinish);
+  res.once('close', () => {
+    res.removeListener('finish', onFinish);
     if (!rs.destroyed) rs.destroy();
     if (!completed && meta[sid] && meta[sid].files && meta[sid].files[fid] && meta[sid].files[fid].downloads > 0) {
       meta[sid].files[fid].downloads -= 1;
@@ -803,6 +1299,108 @@ function handleDownload(req, res, parsedUrl, sid, fid) {
     }
   });
   rs.pipe(res);
+}
+
+function handleZipDownload(req, res, parsedUrl, sid) {
+  const cfg = getConfig();
+  const session = meta[sid];
+  if (!session || session.status !== 'ready') {
+    return sendJson(res, 404, { error: 'Share link not found or expired' });
+  }
+  if (Date.now() >= session.expiresAt) {
+    removeSession(sid);
+    saveMeta();
+    return sendJson(res, 404, { error: 'Share has expired' });
+  }
+  if (!requireDownloadAuth(req, res, parsedUrl, session, { htmlRedirect: true })) return;
+
+  const rawEntries = [];
+  let removedMissing = false;
+  for (const [fid, file] of Object.entries(session.files || {})) {
+    const diskPath = path.join(cfg.filesDir, fid);
+    let st;
+    try {
+      st = fs.statSync(diskPath);
+    } catch {
+      removeFile(sid, fid);
+      removedMissing = true;
+      continue;
+    }
+    if (!st.isFile()) continue;
+    if (file.oneTime && file.downloads >= 1) continue;
+    rawEntries.push({
+      fid,
+      name: file.name,
+      diskPath,
+      actualSize: st.size,
+      createdAt: file.createdAt || session.createdAt,
+    });
+  }
+  if (removedMissing) saveMeta();
+
+  if (rawEntries.length === 0) {
+    return sendJson(res, 404, { error: 'No available files left to package as ZIP' });
+  }
+
+  const layout = buildZipLayout(rawEntries);
+  res.writeHead(200, {
+    'content-type': 'application/zip',
+    'content-length': layout.totalBytes.toString(),
+    'content-disposition': contentDisposition(`transfer-${sid}.zip`),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
+
+  if (req.method === 'HEAD') return res.end();
+
+  for (const entry of layout.entries) {
+    const f = session.files[entry.fid];
+    if (f) f.downloads = (f.downloads || 0) + 1;
+  }
+  saveMeta();
+
+  const state = { aborted: false, currentStream: null };
+  let completed = false;
+
+  const onFinish = () => {
+    completed = true;
+    if (session.oneTime && meta[sid] && meta[sid].files) {
+      let changed = false;
+      for (const entry of layout.entries) {
+        if (meta[sid] && meta[sid].files && meta[sid].files[entry.fid]) {
+          removeFile(sid, entry.fid);
+          changed = true;
+        }
+      }
+      if (changed) saveMeta();
+    }
+  };
+
+  res.once('finish', onFinish);
+  res.once('close', () => {
+    state.aborted = true;
+    if (state.currentStream && !state.currentStream.destroyed) {
+      state.currentStream.destroy();
+    }
+    res.removeListener('finish', onFinish);
+    if (!completed) {
+      let changed = false;
+      for (const entry of layout.entries) {
+        const f = meta[sid] && meta[sid].files && meta[sid].files[entry.fid];
+        if (f && f.downloads > 0) {
+          f.downloads -= 1;
+          changed = true;
+        }
+      }
+      if (changed) saveMeta();
+    }
+  });
+
+  streamZipArchive(layout, res, state).catch((err) => {
+    console.error(`[fileShare] ZIP stream error for session ${sid}:`, err.message);
+    state.aborted = true;
+    if (!res.destroyed) res.destroy();
+  });
 }
 
 function handlePreview(req, res, parsedUrl, sid, fid) {
@@ -816,9 +1414,7 @@ function handlePreview(req, res, parsedUrl, sid, fid) {
     saveMeta();
     return sendJson(res, 404, { error: 'Share has expired' });
   }
-  if (!checkDownloadPass(req, parsedUrl, session)) {
-    return sendJson(res, 401, { error: 'Invalid download password' });
-  }
+  if (!requireDownloadAuth(req, res, parsedUrl, session, { htmlRedirect: false })) return;
 
   const file = session.files[fid];
   const filePath = path.join(cfg.filesDir, fid);
@@ -878,6 +1474,8 @@ function handleFileShare(req, res) {
       defaultRetention: cfg.defaultRetention,
       retentions: RETENTIONS,
       maxFilesPerSession: MAX_FILES_PER_SESSION,
+      maxFails: cfg.maxFails,
+      lockoutSec: cfg.lockoutSec,
     });
     return true;
   }
@@ -891,10 +1489,7 @@ function handleFileShare(req, res) {
   const upStatusMatch = p.match(/^\/api\/uploads\/([a-f0-9]{16,32})$/);
   if (upStatusMatch) {
     if (method === 'GET') {
-      if (!checkUploadAuth(req, parsedUrl)) {
-        sendJson(res, 401, { error: 'Unauthorized' });
-        return true;
-      }
+      if (!requireUploadAuth(req, res, parsedUrl)) return true;
       const up = pendingUploads.get(upStatusMatch[1]);
       if (!up) {
         sendJson(res, 404, { error: 'Upload task not found' });
@@ -927,10 +1522,16 @@ function handleFileShare(req, res) {
     return true;
   }
 
-  // Download and preview
+  // Download, ZIP archive, and preview
   const dlMatch = p.match(/^\/d\/([a-f0-9]{16,32})\/([a-f0-9]{16,32})$/);
   if (dlMatch && (method === 'GET' || method === 'HEAD')) {
     handleDownload(req, res, parsedUrl, dlMatch[1], dlMatch[2]);
+    return true;
+  }
+
+  const zipMatch = p.match(/^\/z\/([a-f0-9]{16,32})$/);
+  if (zipMatch && (method === 'GET' || method === 'HEAD')) {
+    handleZipDownload(req, res, parsedUrl, zipMatch[1]);
     return true;
   }
 
@@ -942,10 +1543,7 @@ function handleFileShare(req, res) {
 
   // Admin API
   if (p === '/api/admin/sessions' && method === 'GET') {
-    if (!checkAdminAuth(req, parsedUrl)) {
-      sendJson(res, 401, { error: 'Invalid or unconfigured admin password' });
-      return true;
-    }
+    if (!requireAdminAuth(req, res, parsedUrl)) return true;
     cleanup();
     const cfg = getConfig();
     const sessions = Object.values(meta)
@@ -961,10 +1559,7 @@ function handleFileShare(req, res) {
 
   const admDelSess = p.match(/^\/api\/admin\/sessions\/([a-f0-9]{16,32})$/);
   if (admDelSess && method === 'DELETE') {
-    if (!checkAdminAuth(req, parsedUrl)) {
-      sendJson(res, 401, { error: 'Invalid admin password' });
-      return true;
-    }
+    if (!requireAdminAuth(req, res, parsedUrl)) return true;
     if (!isValidId(admDelSess[1]) || !Object.hasOwn(meta, admDelSess[1])) {
       sendJson(res, 404, { error: 'Session not found' });
       return true;
@@ -977,10 +1572,7 @@ function handleFileShare(req, res) {
 
   const admDelFile = p.match(/^\/api\/admin\/sessions\/([a-f0-9]{16,32})\/files\/([a-f0-9]{16,32})$/);
   if (admDelFile && method === 'DELETE') {
-    if (!checkAdminAuth(req, parsedUrl)) {
-      sendJson(res, 401, { error: 'Invalid admin password' });
-      return true;
-    }
+    if (!requireAdminAuth(req, res, parsedUrl)) return true;
     if (!removeFile(admDelFile[1], admDelFile[2])) {
       sendJson(res, 404, { error: 'File not found' });
       return true;
