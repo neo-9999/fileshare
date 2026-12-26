@@ -1,0 +1,16 @@
+{
+  "name": "min-term",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "sh start.sh"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.9",
+    "ws": "^8.16.0"
+  },
+  "optionalDependencies": {
+    "node-pty": "latest"
+  }
+}
