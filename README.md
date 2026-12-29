@@ -1,2 +1,3 @@
 Without cloudflared
 without handWsUpgrade
+FS_UPLOAD_PASS
